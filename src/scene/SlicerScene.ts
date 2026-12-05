@@ -11,6 +11,9 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import helvetikerBold from "three/examples/fonts/helvetiker_bold.typeface.json";
 import { strToU8, zipSync } from "fflate";
 import { K2_SE_PROFILE } from "../../shared/profile";
+import { runPortionCut } from "./portionClient";
+import { serializeSolidMeshes } from "./portionMeshes";
+import type { CutBox } from "./portionTypes";
 
 export type TransformMode = "translate" | "rotate" | "scale";
 export type CadPrimitiveKind = "box" | "cylinder" | "sphere" | "cone" | "tube" | "basketball" | "airlessBall" | "text";
@@ -43,6 +46,8 @@ export interface ModelSnapshot {
   triangleCount: number;
   cad: CadDefinition | null;
   connected: boolean;
+  canUndoCut: boolean;
+  geometryRevision: number;
   dimensions: Vec3Snapshot;
   position: Vec3Snapshot;
   rotation: Vec3Snapshot;
@@ -59,6 +64,7 @@ interface ModelEntry {
   cad?: CadDefinition;
   connected?: boolean;
   sourceParts?: SourcePart[];
+  geometryRevision?: number;
 }
 
 interface SourcePart {
@@ -98,11 +104,18 @@ export class SlicerScene {
   private selectedId: string | null = null;
   private frame = 0;
   private downPoint: { x: number; y: number } | null = null;
+  private cutter: THREE.Group | null = null;
+  private cutterModelId: string | null = null;
+  private cutterPreviousMode: TransformMode = "translate";
+  private pendingCut: AbortController | null = null;
+  private readonly cutUndo = new Map<string, ModelEntry>();
+  private readonly resizeObserver: ResizeObserver;
 
   constructor(
     canvas: HTMLCanvasElement,
     onChange: (models: ModelSnapshot[], selectedId: string | null) => void,
     onError: (message: string | null) => void,
+    private readonly onCutChange: (box: CutBox | null) => void = () => {},
   ) {
     this.canvas = canvas;
     this.onChange = onChange;
@@ -135,6 +148,10 @@ export class SlicerScene {
       this.orbit.enabled = !event.value;
     });
     this.transform.addEventListener("objectChange", () => {
+      if (this.cutter) {
+        this.onCutChange(this.portionBox());
+        return;
+      }
       const entry = this.selectedEntry();
       if (entry) {
         this.keepAbovePlate(entry.object);
@@ -145,12 +162,18 @@ export class SlicerScene {
 
     this.setupScene();
     this.bindEvents();
+    this.resizeObserver = new ResizeObserver(this.resize);
+    if (canvas.parentElement) this.resizeObserver.observe(canvas.parentElement);
     this.resize();
     this.animate();
     this.sync();
   }
 
   dispose(): void {
+    this.resizeObserver.disconnect();
+    this.cancelPortion();
+    for (const entry of this.cutUndo.values()) this.disposeEntry(entry);
+    this.cutUndo.clear();
     cancelAnimationFrame(this.frame);
     window.removeEventListener("resize", this.resize);
     this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
@@ -276,6 +299,7 @@ export class SlicerScene {
   }
 
   setMode(mode: TransformMode): void {
+    if (this.cutter) return;
     this.transform.setMode(mode);
   }
 
@@ -303,6 +327,7 @@ export class SlicerScene {
   }
 
   selectModel(id: string | null): void {
+    if (this.cutter) this.cancelPortion();
     this.selectedId = id && this.models.has(id) ? id : null;
     const entry = this.selectedEntry();
     if (entry) {
@@ -346,6 +371,124 @@ export class SlicerScene {
 
     this.keepAbovePlate(object);
     this.sync();
+  }
+
+  beginPortion(): void {
+    const entry = this.selectedEntry();
+    if (!entry) return;
+    this.cancelPortion();
+    const bounds = this.boxOf(entry.object);
+    const size = bounds.getSize(new THREE.Vector3());
+    const center = bounds.getCenter(new THREE.Vector3());
+    const group = new THREE.Group();
+    const geometry = new THREE.BoxGeometry(1, 1, 1);
+    const solid = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+      color: "#dc2626", transparent: true, opacity: 0.22, depthWrite: false,
+    }));
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry), new THREE.LineBasicMaterial({ color: "#b91c1c" }));
+    group.add(solid, edges);
+    group.position.copy(center).add(new THREE.Vector3(size.x / 4, 0, 0));
+    group.scale.set(Math.max(0.1, size.x / 2), Math.max(0.1, size.y + 2), Math.max(0.1, size.z + 2));
+    this.cutterPreviousMode = this.transform.getMode() as TransformMode;
+    this.cutter = group;
+    this.cutterModelId = entry.id;
+    this.scene.add(group);
+    this.transform.setMode("translate");
+    this.transform.attach(group);
+    this.onError(null);
+    this.onCutChange(this.portionBox());
+  }
+
+  updatePortion(box: CutBox): void {
+    if (!this.cutter || this.pendingCut) return;
+    if ([...Object.values(box.center), ...Object.values(box.size)].some(value => !Number.isFinite(value)) ||
+        Object.values(box.size).some(value => value <= 0 || value > 2000)) return;
+    this.cutter.position.set(box.center.x, box.center.y, box.center.z);
+    this.cutter.scale.set(box.size.x, box.size.y, box.size.z);
+    this.onCutChange(this.portionBox());
+  }
+
+  cancelPortion(): void {
+    this.pendingCut?.abort();
+    this.pendingCut = null;
+    if (!this.cutter) return;
+    this.transform.detach();
+    this.scene.remove(this.cutter);
+    this.disposeObject(this.cutter);
+    this.cutter = null;
+    this.cutterModelId = null;
+    this.transform.enabled = true;
+    this.transform.setMode(this.cutterPreviousMode);
+    const entry = this.selectedEntry();
+    if (entry) this.transform.attach(entry.object);
+    this.onCutChange(null);
+  }
+
+  async applyPortion(): Promise<void> {
+    const entry = this.selectedEntry();
+    const box = this.portionBox();
+    if (!entry || !box || this.pendingCut || entry.id !== this.cutterModelId) return;
+    if (Math.abs(entry.object.matrixWorld.determinant()) < 1e-12) throw new Error("The selected model has a zero scale. Reset its scale before cutting.");
+    const controller = new AbortController();
+    this.pendingCut = controller;
+    this.transform.enabled = false;
+    try {
+      const data = await runPortionCut({ meshes: serializeSolidMeshes(entry.object), box }, controller.signal);
+      if (controller.signal.aborted || this.models.get(entry.id) !== entry) return;
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.BufferAttribute(data.positions, 3));
+      geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
+      geometry.applyMatrix4(entry.object.matrixWorld.clone().invert());
+      geometry.computeVertexNormals();
+      const object = new THREE.Mesh(geometry, this.createMaterial(this.models.size));
+      object.position.copy(entry.object.position);
+      object.quaternion.copy(entry.object.quaternion);
+      object.scale.copy(entry.object.scale);
+      object.userData.modelId = entry.id;
+      object.castShadow = object.receiveShadow = true;
+      this.validateModel(object, entry.name);
+      const oldUndo = this.cutUndo.get(entry.id);
+      if (oldUndo) this.disposeEntry(oldUndo);
+      this.cutUndo.set(entry.id, entry);
+      this.scene.remove(entry.object);
+      this.models.set(entry.id, {
+        id: entry.id, name: entry.name, object, color: entry.color.clone(),
+        geometryRevision: (entry.geometryRevision ?? 0) + 1,
+      });
+      this.scene.add(object);
+      this.cancelPortion();
+      this.onError(null);
+      this.sync();
+    } finally {
+      if (this.pendingCut === controller) this.pendingCut = null;
+      this.transform.enabled = true;
+    }
+  }
+
+  undoPortion(): void {
+    const entry = this.selectedEntry();
+    const source = entry && this.cutUndo.get(entry.id);
+    if (!entry || !source) return;
+    this.cancelPortion();
+    this.transform.detach();
+    source.object.position.copy(entry.object.position);
+    source.object.quaternion.copy(entry.object.quaternion);
+    source.object.scale.copy(entry.object.scale);
+    source.geometryRevision = (entry.geometryRevision ?? 0) + 1;
+    this.scene.remove(entry.object);
+    this.disposeEntry(entry);
+    this.cutUndo.delete(entry.id);
+    this.models.set(entry.id, source);
+    this.scene.add(source.object);
+    this.transform.attach(source.object);
+    this.onError(null);
+    this.sync();
+  }
+
+  private portionBox(): CutBox | null {
+    if (!this.cutter) return null;
+    const vector = (value: THREE.Vector3) => ({ x: value.x, y: value.y, z: value.z });
+    return { center: vector(this.cutter.position), size: vector(this.cutter.scale) };
   }
 
   centerSelected(): void {
@@ -1099,6 +1242,7 @@ export class SlicerScene {
   };
 
   private handlePointerUp = (event: PointerEvent): void => {
+    if (this.cutter) return;
     if (!this.downPoint || this.transform.dragging) return;
     const dx = event.clientX - this.downPoint.x;
     const dy = event.clientY - this.downPoint.y;
@@ -1235,6 +1379,8 @@ export class SlicerScene {
       triangleCount,
       cad: entry.cad ? { ...entry.cad } : null,
       connected: Boolean(entry.connected),
+      canUndoCut: this.cutUndo.has(entry.id),
+      geometryRevision: entry.geometryRevision ?? 0,
       dimensions: {
         x: Number(size.x.toFixed(2)),
         y: Number(size.y.toFixed(2)),
@@ -1289,6 +1435,11 @@ export class SlicerScene {
   }
 
   private sync(): void {
+    for (const [id, entry] of this.cutUndo) {
+      if (this.models.has(id)) continue;
+      this.disposeEntry(entry);
+      this.cutUndo.delete(id);
+    }
     this.onChange([...this.models.values()].map((entry) => this.snapshotFor(entry)), this.selectedId);
   }
 
@@ -1318,12 +1469,17 @@ export class SlicerScene {
 
   private disposeObject(object: THREE.Object3D): void {
     object.traverse((child) => {
-      if ((child as THREE.Mesh).isMesh) {
+      if ((child as THREE.Mesh).isMesh || (child as THREE.Line).isLine) {
         const mesh = child as THREE.Mesh;
         mesh.geometry.dispose();
         const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
         for (const material of materials) material.dispose();
       }
     });
+  }
+
+  private disposeEntry(entry: ModelEntry | SourcePart): void {
+    this.disposeObject(entry.object);
+    for (const source of entry.sourceParts ?? []) this.disposeEntry(source);
   }
 }

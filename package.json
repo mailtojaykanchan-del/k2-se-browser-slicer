@@ -24,6 +24,7 @@
     "express": "5.2.1",
     "fflate": "0.8.2",
     "lucide-react": "0.561.0",
+    "manifold-3d": "3.5.5",
     "multer": "2.0.2",
     "react": "19.2.6",
     "react-dom": "19.2.6",

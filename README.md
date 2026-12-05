@@ -63,6 +63,7 @@ The `dist` directory includes the slicing engine under `kiri/` and its WebAssemb
 - CAD mode with editable boxes, cylinders, spheres, cones, and tubes
 - Quick CAD workspace with a built-in natural-language shape interpreter and no download or API key
 - Connect touching or slightly overlapping solids into one movable, exportable, printable compound
+- Delete portion: select a model, move or size the red cutting box, then apply the cut. Works in Prepare, CAD, and AI CAD. Cancel preserves the model; Undo last cut restores the previous geometry and CAD parts. Cut models can be exported as STL/3MF and must be sliced again.
 - CAD STL export plus isometric, top, front, and right camera views
 - Dedicated Convert workspace for local CAD-to-STL, CAD-to-3MF, STL-to-3MF, and 3MF-to-STL conversion
 - STL upload and browser preview

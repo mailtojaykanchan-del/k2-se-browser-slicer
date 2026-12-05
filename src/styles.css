@@ -248,9 +248,12 @@ h1 {
 .viewerPanel {
   min-height: calc(100vh - 96px);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(380px, 1fr) auto;
   overflow: hidden;
 }
+
+.viewerTop { min-width: 0; }
 
 .dropZone {
   width: 100%;
@@ -732,6 +735,37 @@ h1 {
   background: #fbfcfd;
   overflow-x: auto;
 }
+
+.portionToolButton,
+.portionCancel {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: #fff;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.portionToolButton { flex-shrink: 0; }
+.portionToolButton:hover { border-color: #b91c1c; color: #b91c1c; }
+.portionToolButton:disabled { opacity: 0.45; cursor: not-allowed; }
+.portionPanel { padding: 12px; border-bottom: 1px solid var(--line); background: #fff; }
+.portionHeading,
+.portionHeading strong,
+.portionActions,
+.portionKey { display: flex; align-items: center; gap: 8px; }
+.portionHeading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; }
+.portionHeading strong { font-size: 15px; }
+.portionKey { font-size: 13px; color: var(--text-soft); }
+.portionKey i { width: 12px; height: 12px; border: 1px solid #b91c1c; background: #fecaca; }
+.portionFields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; border: 0; padding: 0; margin: 0; min-width: 0; }
+.portionActions { justify-content: flex-end; flex-wrap: wrap; margin-top: 12px; }
+.portionPanel .field { font-size: 14px; }
 
 .iconButton {
   width: 36px;

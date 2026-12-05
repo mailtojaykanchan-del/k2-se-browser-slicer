@@ -7,6 +7,7 @@ import {
   Copy,
   Crosshair,
   Download,
+  Eraser,
   ExternalLink,
   ArrowRightLeft,
   FileUp,
@@ -29,6 +30,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { CadPanel, defaultCadDefinition } from "./components/CadPanel";
 import { ConverterPanel } from "./components/ConverterPanel";
 import { AiCadPanel } from "./components/AiCadPanel";
+import { PortionPanel } from "./components/PortionPanel";
+import type { CutBox } from "./scene/portionTypes";
 import { LayerPreview, type LayerPreviewLayer } from "./components/LayerPreview";
 import { formatDuration, formatGrams, formatMetersFromMm, formatMm } from "./lib/format";
 import {
@@ -82,7 +85,7 @@ type WorkspaceMode = "prepare" | "cad" | "ai" | "convert";
 function plateSignature(models: ModelSnapshot[]): string {
   return JSON.stringify(
     models
-      .map(({ id, dimensions, position, rotation, scale, cad, connected }) => ({ id, dimensions, position, rotation, scale, cad, connected }))
+      .map(({ id, dimensions, position, rotation, scale, cad, connected, geometryRevision }) => ({ id, dimensions, position, rotation, scale, cad, connected, geometryRevision }))
       .sort((a, b) => a.id.localeCompare(b.id)),
   );
 }
@@ -112,6 +115,9 @@ function App() {
   const [aiStatus, setAiStatus] = useState("Cloud AI with automatic retry; no developer API key");
   const [aiStatusKind, setAiStatusKind] = useState<"ready" | "working" | "success" | "error">("ready");
   const [activeLayer, setActiveLayer] = useState(0);
+  const [cutBox, setCutBox] = useState<CutBox | null>(null);
+  const [cutBusy, setCutBusy] = useState(false);
+  const [cutError, setCutError] = useState<string | null>(null);
   const downloadUrlRef = useRef<string | null>(null);
   const resultRef = useRef<HTMLDivElement | null>(null);
   const plateSignatureRef = useRef<string | null>(null);
@@ -130,6 +136,7 @@ function App() {
         setSelectedId(nextSelectedId);
       },
       setSliceError,
+      setCutBox,
     );
     sceneRef.current = scene;
     return () => {
@@ -192,7 +199,7 @@ function App() {
       .map((warning) => `${model.name}: ${warning}`),
   );
   const isSlicing = sliceStartedAt !== null;
-  const canSlice = models.length > 0 && settingsErrors.length === 0 && boundaryErrors.length === 0 && !busyMessage && !isSlicing;
+  const canSlice = models.length > 0 && settingsErrors.length === 0 && boundaryErrors.length === 0 && !busyMessage && !isSlicing && !cutBox;
 
   const roughEstimate = useMemo(() => {
     const maxZ = Math.max(0, ...models.map((model) => model.dimensions.z));
@@ -270,6 +277,26 @@ function App() {
   function updateMode(nextMode: TransformMode) {
     setMode(nextMode);
     sceneRef.current?.setMode(nextMode);
+  }
+
+  function beginPortion() {
+    setCutError(null);
+    sceneRef.current?.beginPortion();
+  }
+
+  async function applyPortion() {
+    if (!sceneRef.current || cutBusy) return;
+    setCutBusy(true);
+    setCutError(null);
+    try {
+      await sceneRef.current.applyPortion();
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError")) {
+        setCutError(error instanceof Error ? error.message : "Could not remove this portion.");
+      }
+    } finally {
+      setCutBusy(false);
+    }
   }
 
   function changeWorkspaceMode(nextMode: WorkspaceMode) {
@@ -374,7 +401,7 @@ function App() {
         const blob = output === "stl"
           ? sceneRef.current?.exportSelectedAsStlBlob()
           : sceneRef.current?.exportSelectedAs3mfBlob();
-        if (!blob || (!selectedModel?.cad && !selectedModel?.connected)) {
+        if (!blob || (!selectedModel?.cad && !selectedModel?.connected && !selectedModel?.geometryRevision)) {
           setConversionNotice("Select a CAD part before converting it.");
           return;
         }
@@ -500,7 +527,7 @@ function App() {
           </div>
         </div>
 
-        <div className="topActions">
+        <div className="topActions" inert={Boolean(cutBox)}>
           <div className="workspaceModeSwitch" role="tablist" aria-label="Workspace mode">
             <button type="button" role="tab" aria-selected={workspaceMode === "prepare"} className={workspaceMode === "prepare" ? "selected" : ""} onClick={() => changeWorkspaceMode("prepare")}>
               <Scissors size={16} />
@@ -553,11 +580,11 @@ function App() {
       </header>
 
       <section className="workspace">
-        <aside className="panel modelPanel">
+        <aside className="panel modelPanel" inert={Boolean(cutBox)}>
           {workspaceMode === "cad" ? (
             <CadPanel
               definition={cadDraft}
-              selectedIsCad={Boolean(selectedModel?.cad || selectedModel?.connected)}
+              selectedIsCad={Boolean(selectedModel?.cad || selectedModel?.connected || selectedModel?.geometryRevision)}
               selectedCanResize={Boolean(selectedModel?.cad)}
               canConnect={Boolean(selectedModel) && models.length > 1}
               canDisassemble={Boolean(selectedModel?.connected)}
@@ -572,7 +599,7 @@ function App() {
             />
           ) : workspaceMode === "convert" ? (
             <ConverterPanel
-              selectedCadName={selectedModel?.cad || selectedModel?.connected ? selectedModel.name : null}
+              selectedCadName={selectedModel?.cad || selectedModel?.connected || selectedModel?.geometryRevision ? selectedModel.name : null}
               converting={busyMessage?.startsWith("Converting ") ?? false}
               notice={conversionNotice}
               onConvert={startConversion}
@@ -653,7 +680,15 @@ function App() {
         </aside>
 
         <section className="viewerPanel">
-          <div className="viewerToolbar" aria-label="Model tools">
+          <div className="viewerTop">
+          <div className="viewerToolbar" aria-label="Model tools" inert={Boolean(cutBox)}>
+            <button className={`portionToolButton ${cutBox ? "active" : ""}`} type="button" disabled={!selectedModel || isSlicing || aiBusy || Boolean(busyMessage)} onClick={beginPortion}>
+              <Eraser size={18} />Delete portion
+            </button>
+            <IconButton label="Undo last cut" disabled={!selectedModel?.canUndoCut || isSlicing || aiBusy} onClick={() => sceneRef.current?.undoPortion()}>
+              <Undo2 size={18} />
+            </IconButton>
+            <span className="toolbarDivider" />
             <IconButton active={mode === "translate"} label="Move" onClick={() => updateMode("translate")}>
               <Move3D size={18} />
             </IconButton>
@@ -696,6 +731,11 @@ function App() {
               <Grid3X3 size={18} />
             </IconButton>
           </div>
+          {cutBox && <PortionPanel box={cutBox} busy={cutBusy} error={cutError}
+            onChange={box => sceneRef.current?.updatePortion(box)}
+            onApply={() => void applyPortion()}
+            onCancel={() => sceneRef.current?.cancelPortion()} />}
+          </div>
 
           <div className="canvasFrame">
             <canvas ref={canvasRef} />
@@ -731,7 +771,7 @@ function App() {
           </div>
         </section>
 
-        <aside className="panel settingsPanel">
+        <aside className="panel settingsPanel" inert={Boolean(cutBox)}>
           <section className="panelSection">
             <div className="sectionTitle">
               <Sparkles size={16} />
